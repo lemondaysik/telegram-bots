@@ -1,4 +1,8 @@
 import os
+import re
+import sys
+import shutil
+import difflib
 import threading
 import time
 import random
@@ -31,7 +35,14 @@ if REDIS_URL:
 start_time = datetime.now(timezone(timedelta(hours=5)))
 messages_count = 0
 
-MY_PLAYLIST_URL = "https://soundcloud.com/lem-happy/sets/viperr-vse-trek?si=f6a1840b377245e98d9e885b0b0c0355&utm_source=clipboard&utm_medium=text&utm_campaign=social_sharing"
+MUSIC_DIR = os.environ.get(
+    "MUSIC_DIR",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "songs"),
+)
+MAX_AUDIO_BYTES = 49 * 1024 * 1024
+SEARCH_TIMEOUT = 90
+SEARCH_DEADLINE = 180
+active_searches = set()
 
 DOTA_FACTS = [
     "Первая версия Dota вышла в 2003 году как мод для Warcraft III.",
@@ -570,48 +581,187 @@ def cmd_qr(message):
         bot.reply_to(message, "❌ Не удалось сгенерировать QR-код. Попробуй позже.")
 
 
+def _normalize(text: str) -> str:
+    text = text.lower().replace("ё", "е")
+    text = re.sub(r"[^a-zа-я0-9]+", " ", text)
+    return " ".join(text.split())
+
+
+def _find_ffmpeg():
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def _search_local(query: str):
+    """Ищет аудио в локальной папке songs/ рядом с ботом."""
+    if not os.path.isdir(MUSIC_DIR):
+        return None
+    q = _normalize(query)
+    if not q:
+        return None
+
+    best_path = None
+    best_score = 0.0
+    for name in os.listdir(MUSIC_DIR):
+        if not name.lower().endswith((".mp3", ".m4a", ".ogg", ".opus", ".flac", ".wav")):
+            continue
+        title = _normalize(os.path.splitext(name)[0])
+        score = difflib.SequenceMatcher(None, q, title).ratio()
+        if q in title:
+            score = max(score, 0.9)
+        if score > best_score:
+            best_path = os.path.join(MUSIC_DIR, name)
+            best_score = score
+    return best_path if best_score >= 0.55 else None
+
+
+def _soundcloud_candidates(query: str, limit: int = 5):
+    cmd = [
+        sys.executable, "-m", "yt_dlp",
+        "--flat-playlist", "--no-warnings", "--ignore-errors",
+        "--socket-timeout", "15",
+        "--print", "%(webpage_url)s",
+        f"scsearch{limit}:{query}",
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+    except subprocess.TimeoutExpired:
+        return []
+
+    urls = []
+    for line in result.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("http") and line not in urls:
+            urls.append(line)
+
+    if not urls:
+        error = (result.stderr or "").strip().splitlines()
+        if error:
+            print(f"SoundCloud поиск не дал результатов: {error[-1]}")
+    return urls
+
+
+def _download_mp3(url: str, tmpdir: str, timeout: int = SEARCH_TIMEOUT):
+    """Скачивает трек и конвертирует в mp3. Возвращает (путь, ошибка)."""
+    os.makedirs(tmpdir, exist_ok=True)
+    cmd = [
+        sys.executable, "-m", "yt_dlp",
+        "--no-playlist", "--no-warnings",
+        "-f", "bestaudio[ext=mp3]/bestaudio",
+        "--extract-audio", "--audio-format", "mp3", "--audio-quality", "5",
+        "--socket-timeout", "20", "--retries", "2",
+        "--max-filesize", "45M",
+        "-o", os.path.join(tmpdir, "%(title).120s.%(ext)s"),
+    ]
+    ffmpeg = _find_ffmpeg()
+    if ffmpeg:
+        cmd += ["--ffmpeg-location", ffmpeg]
+    cmd.append(url)
+
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, "таймаут скачивания"
+
+    files = [
+        os.path.join(tmpdir, name)
+        for name in os.listdir(tmpdir)
+        if name.lower().endswith(".mp3")
+    ]
+    if files:
+        return max(files, key=os.path.getsize), None
+
+    error = (result.stderr or "").strip().splitlines()
+    return None, (error[-1] if error else "не удалось скачать")
+
+
+def _send_mp3(chat_id: int, path: str, query: str):
+    if os.path.getsize(path) > MAX_AUDIO_BYTES:
+        bot.send_message(chat_id, "❌ Трек больше 49 МБ — Telegram не примет его файлом.")
+        return
+
+    stem = os.path.splitext(os.path.basename(path))[0].strip()
+    performer, title = "Mini Viperr", stem or query
+    if " - " in stem:
+        performer, title = [part.strip() for part in stem.split(" - ", 1)]
+
+    with open(path, "rb") as audio:
+        bot.send_audio(
+            chat_id,
+            audio,
+            title=title[:64] or query[:64],
+            performer=performer[:64],
+            timeout=180,
+        )
+
+
 @bot.message_handler(commands=['search'])
 def search_song(message):
     global messages_count
     messages_count += 1
     save_user(message.from_user.id)
 
-    query = message.text.replace('/search', '').strip()
+    parts = message.text.split(maxsplit=1)
+    query = parts[1].strip() if len(parts) > 1 else ""
     if not query:
         bot.reply_to(message, "Укажи название: /search Sunday Morning")
         return
 
-    bot.reply_to(message, "🔍 Ищу и качаю...")
+    user_id = message.from_user.id
+    if user_id in active_searches:
+        bot.reply_to(message, "⏳ Уже ищу по прошлому запросу, подожди немного.")
+        return
 
+    active_searches.add(user_id)
     try:
+        local_file = _search_local(query)
+        if local_file:
+            _send_mp3(message.chat.id, local_file, query)
+            return
+
+        bot.reply_to(message, f"🔍 Ищу «{query}»...")
+        last_error = None
+        deadline = time.time() + SEARCH_DEADLINE
+
         with tempfile.TemporaryDirectory() as tmpdir:
-            cmd = [
-                "yt-dlp",
-                "--default-search", "scsearch",
-                "-f", "ba",
-                "--extract-audio",
-                "--audio-format", "mp3",
-                "-o", os.path.join(tmpdir, "%(title)s.%(ext)s"),
-                f"scsearch:{query} {MY_PLAYLIST_URL}"
-            ]
+            candidates = _soundcloud_candidates(query)
+            for index, url in enumerate(candidates):
+                remaining = int(min(SEARCH_TIMEOUT, deadline - time.time()))
+                if remaining < 15:
+                    break
+                path, error = _download_mp3(
+                    url, os.path.join(tmpdir, f"cand{index}"), timeout=remaining
+                )
+                if path:
+                    _send_mp3(message.chat.id, path, query)
+                    return
+                last_error = error
 
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            # Если SoundCloud не дал результата — пробуем YouTube
+            remaining = int(min(SEARCH_TIMEOUT, deadline - time.time()))
+            if remaining >= 15:
+                path, error = _download_mp3(
+                    f"ytsearch1:{query}", os.path.join(tmpdir, "yt"), timeout=remaining
+                )
+                if path:
+                    _send_mp3(message.chat.id, path, query)
+                    return
+                last_error = error or last_error
 
-            files = [f for f in os.listdir(tmpdir) if f.endswith('.mp3')]
-            if not files:
-                bot.reply_to(message, f"❌ Не нашёл '{query}' в плейлисте.")
-                return
-
-            filepath = os.path.join(tmpdir, files[0])
-
-            with open(filepath, 'rb') as audio:
-                bot.send_audio(message.chat.id, audio)
-
-    except subprocess.TimeoutExpired:
-        bot.reply_to(message, "❌ Превышено время ожидания.")
+        bot.reply_to(message, f"❌ Не нашёл «{query}». Попробуй уточнить: исполнитель + название.")
+        if last_error:
+            print(f"/search '{query}': {last_error}")
     except Exception as e:
-        print(f"Ошибка: {e}")
-        bot.reply_to(message, f"❌ Ошибка: {str(e)}")
+        print(f"Ошибка /search: {e}")
+        bot.reply_to(message, "❌ Не получилось найти трек. Попробуй позже.")
+    finally:
+        active_searches.discard(user_id)
 
 
 @bot.business_message_handler(func=lambda m: m.text and m.text.lower().strip() in ["новости", "news"])
